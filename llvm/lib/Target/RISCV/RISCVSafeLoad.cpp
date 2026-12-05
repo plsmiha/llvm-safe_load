@@ -192,10 +192,8 @@ static UnorderedInstrPtrSet selectLoadsDependent(MachineBasicBlock &MBB,
     }
 
     // NOT LOADS
-    // Reset at a call:
-    //  - anyof: always needs reset after a call
-    //  - allof: only needs reset after call when stack
-    if (MI.isCall() && (SkipDependentLoadsAnyOf || SkipStackConstLoads))
+    // Reset at a call (anyof and allof)
+    if (MI.isCall())
       SafeRegMap.clear();
 
     auto IsSafeUse = [&](const MachineOperand &MO) {
