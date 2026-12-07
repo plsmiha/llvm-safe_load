@@ -21,11 +21,12 @@ static cl::opt<bool> EnableSafeLoad(
              "optimized variant)"),
     cl::init(false));
 
-// Optimization 1: a load addressed as a constant offset from sp/fp
-// sp/fp is implicitly "safe"
-static cl::opt<bool> SkipStackConstLoads(
-    "riscv-slh-opt-stack",
-    cl::desc("Don't harden a load addressed as a constant offset from sp/fp"),
+// Optimization 1 (constant address): a load whose address is fixed at
+// compile time (sp/fp/x0 + constant, absolute, global) is not hardened
+static cl::opt<bool> SkipConstAddrLoads(
+    "riscv-slh-opt-const",
+    cl::desc("Don't harden a load whose address is a compile-time constant "
+             "(sp/fp/x0 + constant, lui, auipc)"),
     cl::init(false));
 
 // Optimization 2 (any_of): a load whose base was produced by a load already
@@ -109,11 +110,11 @@ static bool isRegSafe(const SparseBitVector<> &SafeRegMap, Register Reg, const T
 
 
 //===----------------------------------------------------------------------===//
-// Stack (-riscv-slh-opt-stack)
-// sp/fp + constant
+// Constant address (-riscv-slh-opt-const)
+// sp/fp/x0 + constant, lui/auipc (absolute and global addresses)
 //===----------------------------------------------------------------------===//
 
-static UnorderedInstrPtrSet findStackLoads(MachineBasicBlock &MBB) {
+static UnorderedInstrPtrSet findConstAddrLoads(MachineBasicBlock &MBB) {
  
   MachineFunction &MF = *MBB.getParent();
   // x8 ="fp" only when this function actually reserves it as such;
@@ -121,50 +122,67 @@ static UnorderedInstrPtrSet findStackLoads(MachineBasicBlock &MBB) {
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
   bool HasFP = MF.getSubtarget<RISCVSubtarget>().getFrameLowering()->hasFP(MF);
 
-  UnorderedInstrPtrSet StackLoads;
-  SparseBitVector<> StackRegMap; 
+  UnorderedInstrPtrSet ConstLoads;
+  SparseBitVector<> ConstRegMap; 
 
-  // sp, fp (if reserved as frame pointer), or a reg holding sp/fp + constant
-  auto isStackAddr = [&](Register Reg) {
+  // sp, fp (if reserved as frame pointer), x0, or a reg holding a constant address
+  auto isConstOp = [&](const MachineInstr &MI, unsigned Idx) {
+    const MachineOperand &MO = MI.getOperand(Idx);
+    if (!MO.isReg())
+      return false;
+    Register Reg = MO.getReg();
     return Reg == RISCV::X2 || (HasFP && Reg == RISCV::X8) ||
-           isRegSafe(StackRegMap, Reg, TRI);
+           Reg == RISCV::X0 || isRegSafe(ConstRegMap, Reg, TRI);
   };
 
   for (MachineInstr &MI : MBB) {
     // LOADS
     if (getSafeLoadOpcode(MI.getOpcode())) {
-      if (isStackAddr(MI.getOperand(1).getReg()))
-        StackLoads.insert(&MI);
-      clearReg(StackRegMap, MI.getOperand(0).getReg(), TRI);
+      if (isConstOp(MI, 1))
+        ConstLoads.insert(&MI);
+      clearReg(ConstRegMap, MI.getOperand(0).getReg(), TRI);
       continue;
     }
 
-                           //op 1
-    // ADDI (offset > 2047) sp/fp + constant
-    bool DefIsStackAddr = MI.getOpcode() == RISCV::ADDI &&
-                          MI.getOperand(1).isReg() &&
-                          isStackAddr(MI.getOperand(1).getReg());
+    // lui: immediate only; auipc: pc + immediate (globals)
+    // addi/addiw/slli: input register constant (the immediate always is)
+    // add: both inputs constant (es lui a0, 2; add a1, sp, a0)
+    bool DefIsConstAddr = false;
+    switch (MI.getOpcode()) {
+    case RISCV::LUI:
+    case RISCV::AUIPC:
+      DefIsConstAddr = true;
+      break;
+    case RISCV::ADDI:
+    case RISCV::ADDIW:
+    case RISCV::SLLI:
+      DefIsConstAddr = isConstOp(MI, 1);
+      break;
+    case RISCV::ADD:
+      DefIsConstAddr = isConstOp(MI, 1) && isConstOp(MI, 2);
+      break;
+    }
     // NOT LOADS - maybe more dest
     for (const MachineOperand &MO : MI.operands()) {
       if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
-        clearReg(StackRegMap, MO.getReg(), TRI);
+        clearReg(ConstRegMap, MO.getReg(), TRI);
       }
     }
-    if (DefIsStackAddr)
-      StackRegMap.set(MI.getOperand(0).getReg().id());
+    if (DefIsConstAddr)
+      ConstRegMap.set(MI.getOperand(0).getReg().id());
   }
-  return StackLoads;
+  return ConstLoads;
 }
 
 //===----------------------------------------------------------------------===//
 // Dependent (-riscv-slh-opt-dependent-anyof / -allof)
-// + stack with -riscv-slh-opt-stack 
+// + constant address with -riscv-slh-opt-const 
 //===----------------------------------------------------------------------===//
 
 // anyof - my hardware - one safe input is enough
 // allof - sound-SLH baseline
 static UnorderedInstrPtrSet selectLoadsDependent(MachineBasicBlock &MBB,
-                                                 const UnorderedInstrPtrSet &StackLoads) {
+                                                 const UnorderedInstrPtrSet &ConstLoads) {
   // Reset per block
   UnorderedInstrPtrSet LoadsToHarden;
   SparseBitVector<> SafeRegMap;
@@ -179,13 +197,13 @@ static UnorderedInstrPtrSet selectLoadsDependent(MachineBasicBlock &MBB,
 
       bool IsDependent = isRegSafe(SafeRegMap, Base, TRI);
       clearReg(SafeRegMap, Dst, TRI);
-      if (!(IsDependent || StackLoads.contains(&MI))) {
-        //not safe by dependency or stack
+      if (!(IsDependent || ConstLoads.contains(&MI))) {
+        //not safe by dependency or constant address
         LoadsToHarden.insert(&MI);
         // from now dest is safe bc this ld is safe_ld
         SafeRegMap.set(Dst.id());
       } else if (IsDependent) {
-        // stack destination is not safe, only dependent destination is safe
+        // constant address destination is not safe, only dependent destination is safe
         SafeRegMap.set(Dst.id());
       }
       continue;
@@ -238,14 +256,14 @@ static UnorderedInstrPtrSet selectLoadsDependent(MachineBasicBlock &MBB,
 
 //===----------------------------------------------------------------------===//
 // Naive (-riscv-slh)
-// with -riscv-slh-opt-stack: stack optimization alone
+// with -riscv-slh-opt-const: constant address optimization alone
 //===----------------------------------------------------------------------===//
 
 static UnorderedInstrPtrSet selectLoadsNaive(MachineBasicBlock &MBB,
-                 const UnorderedInstrPtrSet &StackLoads) {
+                 const UnorderedInstrPtrSet &ConstLoads) {
   UnorderedInstrPtrSet LoadsToHarden;
   for (MachineInstr &MI : MBB) {
-    if (getSafeLoadOpcode(MI.getOpcode()) && !StackLoads.contains(&MI)) {
+    if (getSafeLoadOpcode(MI.getOpcode()) && !ConstLoads.contains(&MI)) {
       LoadsToHarden.insert(&MI);
     }
   }
@@ -264,10 +282,10 @@ static bool hardenLoads(MachineFunction &MF, LoadSelector SelectLoadsToHarden) {
 
   bool MadeChange = false;
   for (MachineBasicBlock &MBB : MF) {
-    UnorderedInstrPtrSet StackLoads;
-    if (SkipStackConstLoads)
-      StackLoads = findStackLoads(MBB); // if not, empty
-    for (MachineInstr *MI : SelectLoadsToHarden(MBB, StackLoads)) {
+    UnorderedInstrPtrSet ConstLoads;
+    if (SkipConstAddrLoads)
+      ConstLoads = findConstAddrLoads(MBB); // if not, empty
+    for (MachineInstr *MI : SelectLoadsToHarden(MBB, ConstLoads)) {
       //replace with
       MI->setDesc(TII->get(getSafeLoadOpcode(MI->getOpcode())));
        // get the instruction corresponding to this opcode from the
@@ -283,11 +301,11 @@ static bool hardenLoads(MachineFunction &MF, LoadSelector SelectLoadsToHarden) {
 // Entry point
 //===----------------------------------------------------------------------===//
 //   -riscv-slh                                   naive: every load
-//   -riscv-slh -riscv-slh-opt-stack              stack
+//   -riscv-slh -riscv-slh-opt-const              constant address
 //   -riscv-slh -riscv-slh-opt-dependent-anyof    dependent (any_of, our hardware)
 //   -riscv-slh -riscv-slh-opt-dependent-allof    sound-SLH baseline (all_of)
 //===----------------------------------------------------------------------===//
-//   -riscv-slh-opt-stack can be added to either dependent variant.
+//   -riscv-slh-opt-const can be added to either dependent variant.
 //   At most one of -opt-dependent / -opt-dependent-allof.
 //===----------------------------------------------------------------------===//
 

@@ -8,11 +8,11 @@ B=../build/bin
 OUT=out/safe_ld_configs
 mkdir -p $OUT
 
-ON="-mllvm -riscv-slh"; STK="-mllvm -riscv-slh-opt-stack"
+ON="-mllvm -riscv-slh"; CST="-mllvm -riscv-slh-opt-const"
 ANY="-mllvm -riscv-slh-opt-dependent-anyof"; ALL="-mllvm -riscv-slh-opt-dependent-allof"
-declare -A F=( [noflag]="" [naive]="$ON" [stack]="$ON $STK" [anyof]="$ON $ANY"
-               [anyofstack]="$ON $ANY $STK" [allof]="$ON $ALL" [allofstack]="$ON $ALL $STK" )
-CFGS="noflag naive stack anyof anyofstack allof allofstack"
+declare -A F=( [noflag]="" [naive]="$ON" [const]="$ON $CST" [anyof]="$ON $ANY"
+               [anyofconst]="$ON $ANY $CST" [allof]="$ON $ALL" [allofconst]="$ON $ALL $CST" )
+CFGS="noflag naive const anyof anyofconst allof allofconst"
 
 for c in $CFGS; do
   $B/clang --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mcmodel=medany \
