@@ -31,7 +31,7 @@ def parse(path):
             cur = m.group(1); funcs[cur] = []; continue
         if cur is None: continue
         if re.match(r'^\.LBB\d+_\d+:', line):
-            funcs[cur].append(('block', line.strip()[:-1])); continue
+            funcs[cur].append(('block', line.split(':')[0])); continue
         if re.match(r'^\t(call|tail)\t', line):
             funcs[cur].append(('call', line.split()[1])); continue
         m = LD.match(line)
@@ -40,16 +40,17 @@ def parse(path):
     return funcs
 asm = {c: parse(f'{out}/{c}.s') for c in cfgs}
 hdr = ''.join(f'{c:>11}' for c in cfgs[1:])
+W = max(len(x[2]) for f in asm['noflag'].values() for x in f if x[0] == 'load')
 for fn, items in asm['noflag'].items():
     print(f'\n== {fn}')
-    print(f'   {"load (noflag)":34}{hdr}')
+    print(f'   {"load (noflag)":{W+4}}{hdr}')
     loads = {c: [x for x in asm[c][fn] if x[0] == 'load'] for c in cfgs}
     k = 0
     for it in items:
         if it[0] == 'block': print(f'   {it[1]}:'); continue
         if it[0] == 'call':  print(f'   -- call {it[1]}'); continue
         row = ''.join(f'{loads[c][k][1]:>11}' if k < len(loads[c]) else f'{"?":>11}' for c in cfgs[1:])
-        print(f'   L{k+1:<2} {it[2]:30}{row}')
+        print(f'   L{k+1:<2} {it[2]:{W}}{row}')
         k += 1
     for c in cfgs:
         if len(loads[c]) != len(loads['noflag']):
